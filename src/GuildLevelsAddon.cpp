@@ -5,7 +5,7 @@
  * Addon wire format, both directions: an addon whisper to yourself, "GuildLevels\t<COMMAND>:...".
  *   client -> server  HELLO (perk list + state), STATE, ROSTER, NEWS
  *   server -> client  S:<level>:<xp>:<xp needed>:<today's xp>:<daily cap>:<total xp>:<my week>:<my total>
- *                       :<guild Tithe this week>:<guild Tithe total>:<my Tithe this week> (copper)
+ *                       :<guild Tithe this week>:<guild Tithe total>:<my Tithe this week>:<friendly>
  *                     UP:<level>:<perk name>    the guild just reached that level
  *                     K:<level>:<name>:<description> ... KEND
  *                     R:<name>,<week xp>,<total xp>;... ... REND
@@ -19,17 +19,19 @@
 
 #include "GuildLevels.h"
 #include "CharacterCache.h"
-#include "DBCStores.h"
-#include "ObjectMgr.h"
 #include "Chat.h"
 #include "ChatCommand.h"
+#include "DatabaseEnv.h"
+#include "DBCStores.h"
+#include "GameTime.h"
 #include "Guild.h"
 #include "GuildMgr.h"
+#include "ObjectAccessor.h"
+#include "ObjectMgr.h"
 #include "Player.h"
 #include "ScriptMgr.h"
 #include "WorldPacket.h"
 #include "WorldSession.h"
-#include "GameTime.h"
 #include <algorithm>
 #include <unordered_map>
 
@@ -47,6 +49,15 @@ namespace
     // Addon requests per player, each kind at most once a second (the addon sends two kinds
     // back to back when its window opens). World thread only.
     std::unordered_map<ObjectGuid::LowType, std::array<Milliseconds, REQUEST_COUNT>> lastRequest;
+
+    void ClearOfflineGuildReputation(ObjectGuid::LowType guid)
+    {
+        CharacterDatabasePreparedStatement* stmt =
+            CharacterDatabase.GetPreparedStatement(CHAR_DEL_CHAR_REPUTATION_BY_FACTION);
+        stmt->SetData(0, guid);
+        stmt->SetData(1, GUILD_REPUTATION_FACTION);
+        CharacterDatabase.Execute(stmt);
+    }
 
     bool Throttled(Player* player, Request request)
     {
@@ -120,14 +131,14 @@ namespace
         SendRows(player, "R", rows, "REND");
     }
 
-    // " (Heroic)", " (25)", " (10 Heroic)"... after the instance name; nothing for a normal dungeon.
+    // Nothing after the instance name for a normal dungeon.
     std::string DifficultyLabel(MapEntry const* map, uint32 difficulty)
     {
         if (!map->IsRaid())
-            return difficulty ? " (Heroic)" : "";
+            return difficulty ? " (héroïque)" : "";
         bool heroic = difficulty >= RAID_DIFFICULTY_10MAN_HEROIC;
         bool twentyFive = difficulty == RAID_DIFFICULTY_25MAN_NORMAL || difficulty == RAID_DIFFICULTY_25MAN_HEROIC;
-        return Acore::StringFormat(" ({}{})", twentyFive ? 25 : 10, heroic ? " Heroic" : "");
+        return Acore::StringFormat(" ({}{})", twentyFive ? 25 : 10, heroic ? " héroïque" : "");
     }
 
     std::string Clean(std::string text)
@@ -165,7 +176,12 @@ namespace
                 case NEWS_ITEM_LOOTED:
                 case NEWS_ITEM_CRAFTED:
                     if (ItemTemplate const* proto = sObjectMgr->GetItemTemplate(n.value))
+                    {
                         text = proto->Name1;
+                        if (ItemLocale const* itemLocale = sObjectMgr->GetItemLocale(n.value))
+                            ObjectMgr::GetLocaleString(itemLocale->Name,
+                                player->GetSession()->GetSessionDbLocaleIndex(), text);
+                    }
                     break;
                 case NEWS_ACHIEVEMENT:
                     if (AchievementEntry const* achievement = sAchievementStore.LookupEntry(n.value))
@@ -182,8 +198,9 @@ namespace
     std::string Progress(uint32 guildId)
     {
         GuildState s = GetState(guildId);
-        if (s.level >= MAX_LEVEL)
+        if (s.level >= MAX_GUILD_LEVEL)
             return Acore::StringFormat("level {} (max)", s.level);
+
         std::string text = Acore::StringFormat("level {}, {} / {} XP to level {}", s.level, s.xp, XPForLevel(s.level), s.level + 1);
         if (uint64 cap = DailyCap(s.level))
             text += Acore::StringFormat(", {} / {} today", s.dayXp, cap);
@@ -222,20 +239,28 @@ namespace GuildLevels
         uint32 guildId = player->GetGuildId();
         if (!guildId || !GetConfig().enabled)
         {
-            SendAddon(player, "S:0:0:0:0:0:0:0:0:0:0:0");
+            SendAddon(player, "S:0:0:0:0:0:0:0:0:0:0:0:0");
             return;
         }
         GuildState s = GetState(guildId);
         MemberStats me = GetMemberStats(player->GetGUID().GetCounter(), guildId);
-        SendAddon(player, Acore::StringFormat("S:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}", s.level, s.xp, XPForLevel(s.level),
-            s.dayXp, DailyCap(s.level), s.totalXp, me.weekXp, me.totalXp, s.cashWeekMoney, s.cashTotal, me.weekCash));
+        SendAddon(player, Acore::StringFormat("S:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}", s.level, s.xp,
+            XPForLevel(s.level), s.dayXp, DailyCap(s.level), s.totalXp, me.weekXp, me.totalXp, s.cashWeekMoney,
+            s.cashTotal, me.weekCash, HasFriendlyGuildReputation(player) ? 1 : 0));
     }
 }
 
 class GuildLevelsAddonPlayerScript : public PlayerScript
 {
 public:
-    GuildLevelsAddonPlayerScript() : PlayerScript("GuildLevelsAddonPlayerScript", { PLAYERHOOK_CAN_PLAYER_USE_PRIVATE_CHAT, PLAYERHOOK_ON_LOGOUT }) { }
+    GuildLevelsAddonPlayerScript() : PlayerScript("GuildLevelsAddonPlayerScript", {
+        PLAYERHOOK_CAN_PLAYER_USE_PRIVATE_CHAT, PLAYERHOOK_ON_LOGIN, PLAYERHOOK_ON_LOGOUT }) { }
+
+    void OnPlayerLogin(Player* player) override
+    {
+        SyncGuildReputation(player, player->GetGuildId() != 0);
+        RefreshPerks(player, true);
+    }
 
     void OnPlayerLogout(Player* player) override
     {
@@ -323,7 +348,26 @@ private:
 class GuildLevelsGuildScript : public GuildScript
 {
 public:
-    GuildLevelsGuildScript() : GuildScript("GuildLevelsGuildScript", { GUILDHOOK_ON_EVENT, GUILDHOOK_ON_DISBAND }) { }
+    GuildLevelsGuildScript() : GuildScript("GuildLevelsGuildScript", {
+        GUILDHOOK_ON_ADD_MEMBER, GUILDHOOK_ON_REMOVE_MEMBER, GUILDHOOK_ON_EVENT, GUILDHOOK_ON_DISBAND }) { }
+
+    void OnAddMember(Guild* /*guild*/, Player* player, uint8& /*rank*/) override
+    {
+        if (player)
+            SyncGuildReputation(player, true, true);
+    }
+
+    void OnRemoveMemberWithGuid(Guild* /*guild*/, ObjectGuid guid, Player* player, bool /*isDisbanding*/,
+        bool /*isKicked*/) override
+    {
+        if (player)
+        {
+            SyncGuildReputation(player, false);
+            RefreshPerks(player, true);
+        }
+        else if (guid)
+            ClearOfflineGuildReputation(guid.GetCounter());
+    }
 
     // Leaving or being removed resets a member's contribution, as in Cataclysm.
     void OnEvent(Guild* /*guild*/, uint8 eventType, ObjectGuid::LowType playerGuid1, ObjectGuid::LowType playerGuid2, uint8 /*newRank*/) override
@@ -332,6 +376,9 @@ public:
             ForgetMember(playerGuid1);
         else if (eventType == GUILD_EVENT_LOG_UNINVITE_PLAYER)
             ForgetMember(playerGuid2);
+        else if (eventType == GUILD_EVENT_LOG_JOIN_GUILD &&
+            !ObjectAccessor::FindConnectedPlayer(ObjectGuid::Create<HighGuid::Player>(playerGuid1)))
+            ClearOfflineGuildReputation(playerGuid1);
     }
 
     void OnDisband(Guild* guild) override

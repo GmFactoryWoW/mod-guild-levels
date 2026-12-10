@@ -28,12 +28,12 @@
 #include "GuildLevels.h"
 #include "Creature.h"
 #include "Formulas.h"
+#include "GameTime.h"
 #include "Group.h"
 #include "Item.h"
-#include "GameTime.h"
 #include "KillRewarder.h"
-#include "ObjectMgr.h"
 #include "Map.h"
+#include "ObjectMgr.h"
 #include "Player.h"
 #include "QuestDef.h"
 #include "ScriptMgr.h"
@@ -67,8 +67,8 @@ namespace
     {
         uint32 members = 0;                             // guild members on the boss's map, bots too
         uint8 highestLevel = 0;
-        std::vector<ObjectGuid::LowType> realPlayers;   // who gets the credit
-        std::vector<ObjectGuid::LowType> bots;          // credited too when bots may earn
+        std::vector<Player*> realPlayers;              // who gets the credit
+        std::vector<Player*> bots;                     // credited too when bots may earn
     };
 
     // Guild XP percentage for a guild group of `members` guild members out of `groupSize`.
@@ -112,9 +112,9 @@ namespace
             ++p.members;
             p.highestLevel = std::max(p.highestLevel, member->GetLevel());
             if (IsRealPlayer(member))
-                p.realPlayers.push_back(member->GetGUID().GetCounter());
+                p.realPlayers.push_back(member);
             else
-                p.bots.push_back(member->GetGUID().GetCounter());
+                p.bots.push_back(member);
         }
 
         auto best = std::max_element(presence.begin(), presence.end(),
@@ -139,7 +139,7 @@ namespace
             xp *= GetConfig().heroicBonus;
         xp = xp * percent / 100.0;
 
-        std::vector<ObjectGuid::LowType> credited = p.realPlayers;
+        std::vector<Player*> credited = p.realPlayers;
         if (GetConfig().botGuildsEarn || (GetConfig().botsEarnWithGuildmate && !p.realPlayers.empty()))
             credited.insert(credited.end(), p.bots.begin(), p.bots.end());
         AddXP(best->first, uint64(xp), credited);
@@ -206,7 +206,7 @@ public:
             return;
 
         uint64 xp = uint64(double(xpValue) * GetConfig().questShare);
-        AddXP(player->GetGuildId(), xp, { player->GetGUID().GetCounter() });
+        AddXP(player->GetGuildId(), xp, { player });
     }
 
     // Fires for everyone the kill rewards: whoever tagged the creature, or each of their group in
@@ -225,7 +225,7 @@ public:
         if (victim->GetLevel() <= Acore::XP::GetGrayLevel(player->GetLevel()))
             return;
 
-        AddXP(player->GetGuildId(), xp, { player->GetGUID().GetCounter() });
+        AddXP(player->GetGuildId(), xp, { player });
     }
 };
 

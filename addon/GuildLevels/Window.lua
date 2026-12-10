@@ -5,15 +5,19 @@
 -- tab of the social window (the guild's level on a tabard icon) opens it, as does /glevel.
 
 local GL = GuildLevels
+if GL.Toggle then
+    return
+end
+
 local WIDTH, HEIGHT = 384, 506
-local ROW_HEIGHT = 46
+local ROW_HEIGHT = 56
 local CONTENT_WIDTH = WIDTH - 68
 local GOLD, GRAY, WHITE = { 1, 0.82, 0 }, { 0.5, 0.5, 0.5 }, { 1, 1, 1 }
 
 local window = CreateFrame("Frame", "GuildLevelsFrame", UIParent)
 window:SetSize(WIDTH, HEIGHT)
 window:SetPoint("CENTER")
-window:SetFrameStrata("HIGH")
+window:SetFrameStrata("DIALOG") -- Keep the window above character panels when they open.
 window:SetToplevel(true)
 window:SetMovable(true)
 window:EnableMouse(true)
@@ -86,7 +90,7 @@ cash:SetWidth(WIDTH - 50)
 
 -- Tabs along the bottom, as on the character window
 local TABS = { "perks", "news", "roster" }
-local TAB_TEXT = { perks = "Perks", news = "News", roster = "Contribution" }
+local TAB_TEXT = { perks = "Avantages", news = "Actualités", roster = "Contributions" }
 local current = "perks"
 
 -- News comes again only when the last copy is a minute old, so this window and DragonUI's guild
@@ -114,7 +118,7 @@ for i, key in ipairs(TABS) do
     tab:SetID(i)
     tab:SetText(TAB_TEXT[key])
     if i == 1 then
-        tab:SetPoint("TOPLEFT", window, "BOTTOMLEFT", 11, 2)
+        tab:SetPoint("TOPLEFT", window, "BOTTOMLEFT", 11, 6)
     else
         tab:SetPoint("LEFT", _G["GuildLevelsFrameTab" .. (i - 1)], "RIGHT", -15, 0)
     end
@@ -155,6 +159,12 @@ scroll:SetScrollChild(content)
 
 local perkRows, rosterRows, newsRows = {}, {}, {}
 
+local function hidePerkTooltip(row)
+    if GameTooltip:IsOwned(row) then
+        GameTooltip:Hide()
+    end
+end
+
 local function perkRow(i)
     local row = perkRows[i]
     if row then
@@ -166,6 +176,20 @@ local function perkRow(i)
     row.icon = row:CreateTexture(nil, "ARTWORK")
     row.icon:SetSize(32, 32)
     row.icon:SetPoint("TOPLEFT", 2, -4)
+    row.lock = row:CreateTexture(nil, "OVERLAY")
+    row.lock:SetTexture("Interface\\Buttons\\LockButton-Locked-Up")
+    row.lock:SetTexCoord(6 / 32, 25 / 32, 7 / 32, 25 / 32)
+    row.lock:SetSize(16, 16)
+    row.lock:SetPoint("BOTTOMRIGHT", row.icon, "BOTTOMRIGHT")
+    row:SetScript("OnEnter", function(self)
+        if self.lock:IsShown() then
+            GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+            GameTooltip:SetText("Avantage désactivé jusqu'à obtention du rang amical de guilde", 1, 1, 1, 1, true)
+            GameTooltip:Show()
+        end
+    end)
+    row:SetScript("OnLeave", hidePerkTooltip)
+    row:SetScript("OnHide", hidePerkTooltip)
     row.name = row:CreateFontString(nil, "OVERLAY", "GameFontNormal")
     row.name:SetPoint("TOPLEFT", row.icon, "TOPRIGHT", 8, 0)
     row.level = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
@@ -202,14 +226,21 @@ local function color(fs, c)
 end
 
 local function drawPerks()
+    local reputationLocked = GL.level > 0 and not GL.friendly
     for i, perk in ipairs(GL.perks) do
         local row = perkRow(i)
-        local have = GL.level >= perk.level
+        local have = GL.friendly and GL.level >= perk.level
         row.icon:SetTexture("Interface\\Icons\\" .. (GL.ICONS[perk.level] or "INV_Misc_QuestionMark"))
         row.icon:SetDesaturated(not have)
+        if reputationLocked then
+            row.lock:Show()
+        else
+            row.lock:Hide()
+        end
+        row:EnableMouse(reputationLocked)
         row.name:SetText(perk.name)
         color(row.name, have and GOLD or GRAY)
-        row.level:SetText("Level " .. perk.level)
+        row.level:SetText("Niv. " .. perk.level)
         color(row.level, have and WHITE or GRAY)
         row.text:SetText(perk.description)
         color(row.text, have and WHITE or GRAY)
@@ -223,8 +254,8 @@ end
 
 local function drawRoster()
     local header = rosterRow(1)
-    header.name:SetText("Member")
-    header.week:SetText("This week")
+    header.name:SetText("Membre")
+    header.week:SetText("Cette semaine")
     header.total:SetText("Total")
     for _, fs in ipairs({ header.name, header.week, header.total }) do
         color(fs, GOLD)
@@ -297,13 +328,13 @@ end
 local function ago(seconds)
     seconds = math.max(0, seconds)
     if seconds < 60 then
-        return "Just now"
+        return "À l’instant"
     elseif seconds < 3600 then
-        return format("%d |4minute:minutes; ago", math.floor(seconds / 60))
+        return format("Il y a %d min", math.floor(seconds / 60))
     elseif seconds < 86400 then
-        return format("%d |4hour:hours; ago", math.floor(seconds / 3600))
+        return format("Il y a %d h", math.floor(seconds / 3600))
     end
-    return format("%d |4day:days; ago", math.floor(seconds / 86400))
+    return format("Il y a %d j", math.floor(seconds / 86400))
 end
 
 local function member(name)
@@ -314,31 +345,32 @@ end
 -- doesn't know.
 local function newsItem(item)
     if item.type == GL.NEWS_GUILD_LEVEL then
-        local text = format("The guild reached |cff40ff40level %d|r.", item.value)
+        local text = format("La guilde a atteint le |cff40ff40niveau %d|r.", item.value)
         if item.text ~= "" then
-            text = text .. format(" New perk: |cffffd200%s|r", item.text)
+            text = text .. format(" Nouvel avantage : |cffffd200%s|r", item.text)
         end
         return text, "Interface\\Icons\\Achievement_Reputation_01"
     elseif item.type == GL.NEWS_ENCOUNTER then
         local boss = "|cffffd200" .. (item.text ~= "" and item.text or UNKNOWN) .. "|r"
         if item.text2 ~= "" then
-            return format("Guild group defeated %s in %s.", boss, item.text2), "Interface\\Icons\\INV_Misc_Head_Dragon_01"
+            return format("La guilde a vaincu %s (%s).", boss, item.text2), "Interface\\Icons\\INV_Misc_Head_Dragon_01"
         end
-        return format("Guild group defeated %s.", boss), "Interface\\Icons\\INV_Misc_Head_Dragon_01"
+        return format("La guilde a vaincu %s.", boss), "Interface\\Icons\\INV_Misc_Head_Dragon_01"
     elseif item.type == GL.NEWS_ITEM_LOOTED or item.type == GL.NEWS_ITEM_CRAFTED then
         local _, link, _, _, _, _, _, _, _, icon = GetItemInfo(item.value)
         if not link then
             local c = ITEM_QUALITY_COLORS[item.extra] or ITEM_QUALITY_COLORS[4]
             link = format("%s|Hitem:%d:0:0:0:0:0:0:0:0|h[%s]|h|r", c.hex, item.value,
-                item.text ~= "" and item.text or ("Item " .. item.value))
+                item.text ~= "" and item.text or ("Objet " .. item.value))
         end
-        local verb = item.type == GL.NEWS_ITEM_CRAFTED and "%s crafted %s." or "%s obtained %s."
+        local verb = item.type == GL.NEWS_ITEM_CRAFTED and "%s a fabriqué %s." or "%s a obtenu %s."
         return format(verb, member(item.who), link), icon or GetItemIcon(item.value) or "Interface\\Icons\\INV_Misc_QuestionMark",
             "item:" .. item.value, link
     elseif item.type == GL.NEWS_ACHIEVEMENT then
         local _, name, _, _, _, _, _, _, _, icon = GetAchievementInfo(item.value)
         local link = GetAchievementLink(item.value)
-        return format("%s earned %s.", member(item.who), link or ("|cffffff00[" .. (name or item.text) .. "]|r")),
+        return format("%s a obtenu le haut fait %s.", member(item.who),
+            link or ("|cffffff00[" .. (name or item.text) .. "]|r")),
             icon or "Interface\\Icons\\Achievement_General", link, link
     end
 end
@@ -364,7 +396,7 @@ local function drawNews()
         local row = newsRow(1)
         row.icon:Hide()
         row.time:SetText("")
-        row.text:SetText(GL.newsAt and "Nothing has happened in the guild yet." or "Waiting for the server...")
+        row.text:SetText(GL.newsAt and "Aucune actualité de guilde." or "En attente du serveur…")
         row.link, row.chatLink = nil, nil
         row:Show()
     end
@@ -381,20 +413,21 @@ function GL.RefreshWindow()
 
     local guild = GetGuildInfo("player")
     if not GL.connected then
-        title:SetText("Guild Levels")
-        subtitle:SetText("Waiting for the server (mod-guild-levels)...")
+        title:SetText("Niveaux de guilde")
+        subtitle:SetText("En attente du serveur (mod-guild-levels)…")
     elseif not guild or GL.level == 0 then
-        title:SetText("Guild Levels")
-        subtitle:SetText("You are not in a guild.")
+        title:SetText("Niveaux de guilde")
+        subtitle:SetText("Vous ne faites pas partie d’une guilde.")
     else
         title:SetText(guild)
-        subtitle:SetText("Guild level " .. GL.level)
+        local guildLevel = "Niveau de guilde " .. GL.level
+        subtitle:SetText(GL.friendly and guildLevel or guildLevel .. " · Amical requis pour les avantages")
     end
 
     if GL.level >= GL.MAX_LEVEL then
         bar:SetMinMaxValues(0, 1)
         bar:SetValue(1)
-        barText:SetText("Maximum level")
+        barText:SetText("Niveau maximum")
     else
         bar:SetMinMaxValues(0, math.max(1, GL.needed))
         bar:SetValue(GL.xp)
@@ -403,18 +436,20 @@ function GL.RefreshWindow()
 
     local parts = {}
     if GL.cap > 0 then
-        parts[#parts + 1] = "Today: " .. GL.Number(GL.today) .. " / " .. GL.Number(GL.cap)
+        parts[#parts + 1] = "Aujourd’hui : " .. GL.Number(GL.today) .. " / " .. GL.Number(GL.cap)
     end
-    parts[#parts + 1] = "You this week: " .. GL.Number(GL.myWeek)
+    parts[#parts + 1] = "Votre XP cette semaine : " .. GL.Number(GL.myWeek)
+    local summary = table.concat(parts, "   ")
     local nextPerk = GL.NextPerk()
     if nextPerk then
-        parts[#parts + 1] = "Next: " .. nextPerk.name .. " (level " .. nextPerk.level .. ")"
+        summary = summary .. format("\nProchain avantage : %s (niv. %d)", nextPerk.name, nextPerk.level)
     end
-    detail:SetText(table.concat(parts, "   "))
+    detail:SetText(summary)
 
     -- Guild Tithe (guild level 7) pays into the bank without a word; this is where it shows.
     if GL.level >= 7 then
-        cash:SetText("Guild Tithe this week: " .. GL.Money(GL.cashWeek) .. "  (you: " .. GL.Money(GL.myCashWeek) .. ")")
+        cash:SetText(format("%s cette semaine : %s (vous : %s)", GL.cashLabel,
+            GL.Money(GL.cashWeek), GL.Money(GL.myCashWeek)))
     else
         cash:SetText("")
     end
@@ -500,15 +535,15 @@ local function makeGuildButton()
     end)
     guildButton:SetScript("OnEnter", function(self)
         GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-        GameTooltip:AddLine("Guild Level " .. GL.level)
+        GameTooltip:AddLine("Niveau de guilde " .. GL.level)
         if GL.level < GL.MAX_LEVEL then
-            GameTooltip:AddLine(GL.Number(GL.xp) .. " / " .. GL.Number(GL.needed) .. " guild XP", 1, 1, 1)
+            GameTooltip:AddLine(GL.Number(GL.xp) .. " / " .. GL.Number(GL.needed) .. " XP de guilde", 1, 1, 1)
         end
         local nextPerk = GL.NextPerk()
         if nextPerk then
-            GameTooltip:AddLine("Next perk: " .. nextPerk.name .. " (level " .. nextPerk.level .. ")", 1, 0.82, 0)
+            GameTooltip:AddLine(format("Prochain avantage : %s (niv. %d)", nextPerk.name, nextPerk.level), 1, 0.82, 0)
         end
-        GameTooltip:AddLine("Click for perks, news and contribution.", 0.6, 0.6, 0.6)
+        GameTooltip:AddLine("Afficher les avantages, les actualités et les contributions.", 0.6, 0.6, 0.6)
         GameTooltip:Show()
     end)
     guildButton:SetScript("OnLeave", function()
@@ -520,8 +555,14 @@ end
 local loader = CreateFrame("Frame")
 loader:RegisterEvent("PLAYER_LOGIN")
 loader:SetScript("OnEvent", function()
-    -- Saved variables are only there once the addon has loaded.
-    GuildLevelsDB = GuildLevelsDB or {}
+    if GL.frameXML then
+        GuildLevelsFrameXMLDB = GuildLevelsFrameXMLDB or {}
+        local key = GetRealmName() .. ":" .. UnitName("player")
+        GuildLevelsFrameXMLDB[key] = GuildLevelsFrameXMLDB[key] or {}
+        GuildLevelsDB = GuildLevelsFrameXMLDB[key]
+    else
+        GuildLevelsDB = GuildLevelsDB or {}
+    end
     current = TAB_TEXT[GuildLevelsDB.tab] and GuildLevelsDB.tab or "perks"
     makeGuildButton()
     if GuildFrame then

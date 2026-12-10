@@ -12,8 +12,8 @@
 #ifndef MOD_GUILD_LEVELS_H
 #define MOD_GUILD_LEVELS_H
 
-#include "Define.h"
 #include "DatabaseEnvFwd.h"
+#include "Define.h"
 #include "ObjectGuid.h"
 #include <array>
 #include <string>
@@ -26,8 +26,9 @@ class WorldSession;
 
 namespace GuildLevels
 {
-    constexpr uint8 MAX_LEVEL = 25;
+    constexpr uint8 MAX_GUILD_LEVEL = 25;
     constexpr char const* PREFIX = "GuildLevels";
+    constexpr uint16 GUILD_REPUTATION_FACTION = 1162;
 
     // The guild level each perk unlocks at. A perk with two ranks has a level for each.
     enum PerkLevel : uint8
@@ -130,6 +131,9 @@ namespace GuildLevels
     uint64 DailyCap(uint8 level);
 
     uint8 GetLevel(uint32 guildId);
+    bool HasFriendlyGuildReputation(Player const* player);
+    uint8 GetPerkLevel(Player const* player);
+    void SyncGuildReputation(Player* player, bool isMember, bool newlyJoined = false);
     GuildState GetState(uint32 guildId);
     bool HasPerk(Player const* player, uint8 perkLevel);
 
@@ -137,10 +141,9 @@ namespace GuildLevels
     // level1, else 0. The ranks don't add up.
     uint32 RankValue(uint8 guildLevel, uint8 level2, uint32 value2, uint8 level1, uint32 value1);
 
-    // Adds guild XP, with Loyal Following's bonus, capped by the daily cap. Contributors are
-    // characters who earned it; the XP is split between them for the roster. Returns what the
-    // guild got.
-    uint64 AddXP(uint32 guildId, uint64 xp, std::vector<ObjectGuid::LowType> const& contributors);
+    // Awards guild XP and divides the accepted XP among contributors for the roster and reputation.
+    // Contributors must be on the calling thread's map (or the world thread).
+    void AddXP(uint32 guildId, uint64 xp, std::vector<Player*> const& contributors);
 
     // GM commands: set the level outright, or add XP without the cap.
     void SetLevel(uint32 guildId, uint8 level);

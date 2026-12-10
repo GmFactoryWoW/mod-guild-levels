@@ -4,7 +4,7 @@
 -- Wire format, both directions: an addon whisper to yourself, "<COMMAND>:<field>:<field>...".
 --   to the server    HELLO, STATE, ROSTER, NEWS
 --   from the server  S:<level>:<xp>:<needed>:<today>:<daily cap>:<total>:<my week>:<my total>
---                      :<guild Tithe this week>:<guild Tithe total>:<my Tithe this week>
+--                      :<guild Tithe this week>:<guild Tithe total>:<my Tithe this week>:<friendly>
 --                    UP:<level>:<perk name>   (the guild just levelled up)
 --                    K:<level>:<name>:<description> ... KEND
 --                    R:<name>,<week>,<total>;... ... REND
@@ -15,24 +15,35 @@
 --                      (value id, extra points, text name).
 --
 -- Other addons (DragonUI's guild window) read the GuildLevels table and set GL.OnUpdate to hear
--- about new data. This fork has no guild reputation or rewards: noRewards tells them so, and
--- rewards stays empty for those that list it anyway. cashLabel names the guild-bank perk.
+-- about new data. The module has no guild rewards, so rewards stays empty. cashLabel names the guild-bank perk.
 
+if GuildLevels then
+    return
+end
+
+local addonName = ...
 local PREFIX = "GuildLevels"
 local MAX_LEVEL = 25
 
+local frameXML = addonName ~= "GuildLevels"
+if frameXML and type(RegisterForSave) == "function" then
+    RegisterForSave("GuildLevelsFrameXMLDB")
+end
+
 GuildLevels = {
+    frameXML = frameXML,
     connected = false,  -- the server answered, so mod-guild-levels is there
     level = 0,          -- 0: not in a guild
     xp = 0, needed = 0, today = 0, cap = 0, total = 0,
     myWeek = 0, myTotal = 0,
     cashWeek = 0, cashTotal = 0, myCashWeek = 0,   -- Guild Tithe, copper
+    friendly = false,
     perks = {},         -- in level order: { level, name, description }
     roster = {},        -- { name, week, total }, most this week first
     news = {},          -- { type, time, who, value, extra, text, text2 }, newest first
     rewards = {},       -- always empty: this fork has no guild rewards
     noRewards = true,   -- for other addons (DragonUI): there is no rewards list to show
-    cashLabel = "Guild Tithe",  -- for other addons: this fork's name for the guild-bank perk (upstream: Cash Flow)
+    cashLabel = "Dîme de guilde",  -- for other addons: the guild-bank perk (upstream: Cash Flow)
     newsClockOffset = 0,    -- server time minus time(), for "3 hours ago"
     newsAt = nil,           -- GetTime() when the news last came in
     NEWS_GUILD_LEVEL = 0, NEWS_ENCOUNTER = 1, NEWS_ITEM_LOOTED = 2, NEWS_ITEM_CRAFTED = 3, NEWS_ACHIEVEMENT = 4,
@@ -77,14 +88,18 @@ local function onMessage(message)
             v[#v + 1] = tonumber(n) or 0
         end
         GL.connected = true
-        GL.level, GL.xp, GL.needed, GL.today, GL.cap, GL.total, GL.myWeek, GL.myTotal =
-            v[1] or 0, v[2] or 0, v[3] or 0, v[4] or 0, v[5] or 0, v[6] or 0, v[7] or 0, v[8] or 0
+        GL.level = math.min(MAX_LEVEL, math.max(0, v[1] or 0))
+        GL.xp = GL.level < MAX_LEVEL and (v[2] or 0) or 0
+        GL.needed = GL.level < MAX_LEVEL and (v[3] or 0) or 0
+        GL.today, GL.cap, GL.total, GL.myWeek, GL.myTotal = v[4] or 0, v[5] or 0, v[6] or 0, v[7] or 0, v[8] or 0
         GL.cashWeek, GL.cashTotal, GL.myCashWeek = v[9] or 0, v[10] or 0, v[11] or 0
+        GL.friendly = v[12] == nil or v[12] == 1
         GL.Refresh()
     elseif command == "UP" then
         local level, perk = rest:match("^(%d+):(.*)$")
-        if level and GL.ShowLevelUp then
-            GL.ShowLevelUp(tonumber(level), perk)
+        level = tonumber(level)
+        if level and level >= 1 and level <= MAX_LEVEL and GL.ShowLevelUp then
+            GL.ShowLevelUp(level, perk)
         end
     elseif command == "K" then
         local level, name, description = rest:match("^(%d+):([^:]*):(.*)$")
@@ -112,10 +127,11 @@ local function onMessage(message)
         pendingNews = pendingNews or {}
         for row in rest:gmatch("[^;]+") do
             local t, when, who, value, extra, text, text2 = row:match("^(%d+),(%d+),([^,]*),(%d+),(%d+),([^,]*),(.*)$")
-            if t then
+            t, value = tonumber(t), tonumber(value)
+            if t and (t ~= GL.NEWS_GUILD_LEVEL or (value >= 1 and value <= MAX_LEVEL)) then
                 pendingNews[#pendingNews + 1] = {
-                    type = tonumber(t), time = tonumber(when), who = who ~= "" and who or nil,
-                    value = tonumber(value), extra = tonumber(extra), text = text, text2 = text2,
+                    type = t, time = tonumber(when), who = who ~= "" and who or nil,
+                    value = value, extra = tonumber(extra), text = text, text2 = text2,
                 }
             end
         end
@@ -140,26 +156,26 @@ function GL.NextPerk()
     end
 end
 
--- Copper as "12g 34s 56c", in coin colours, leaving out the empty leading parts.
+-- Copper as "12 po 34 pa 56 pc", in coin colours, leaving out the empty leading parts.
 function GL.Money(copper)
     copper = math.floor(copper or 0)
     local gold, silver, rest = math.floor(copper / 10000), math.floor(copper / 100) % 100, copper % 100
     local parts = {}
     if gold > 0 then
-        parts[#parts + 1] = "|cffffd700" .. GL.Number(gold) .. "g|r"
+        parts[#parts + 1] = "|cffffd700" .. GL.Number(gold) .. " po|r"
     end
     if gold > 0 or silver > 0 then
-        parts[#parts + 1] = "|cffc7c7cf" .. silver .. "s|r"
+        parts[#parts + 1] = "|cffc7c7cf" .. silver .. " pa|r"
     end
-    parts[#parts + 1] = "|cffeda55f" .. rest .. "c|r"
+    parts[#parts + 1] = "|cffeda55f" .. rest .. " pc|r"
     return table.concat(parts, " ")
 end
 
--- 1234567 -> "1,234,567"
+-- 1234567 -> "1 234 567"
 function GL.Number(n)
     local text = tostring(math.floor(n or 0))
-    local out = text:reverse():gsub("(%d%d%d)", "%1,"):reverse()
-    return (out:gsub("^,", ""))
+    local out = text:reverse():gsub("(%d%d%d)", "%1 "):reverse()
+    return (out:gsub("^(-?) ", "%1"))
 end
 
 local frame = CreateFrame("Frame")

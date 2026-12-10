@@ -24,27 +24,27 @@
 
 #include "GuildLevels.h"
 #include "Bag.h"
+#include "CharacterCache.h"
+#include "Chat.h"
 #include "Creature.h"
 #include "DataMap.h"
+#include "DBCStores.h"
 #include "GameObject.h"
+#include "GameTime.h"
 #include "Group.h"
 #include "Guild.h"
+#include "GuildPackets.h"
 #include "Item.h"
+#include "Log.h"
 #include "LootMgr.h"
 #include "Map.h"
+#include "ObjectMgr.h"
 #include "Player.h"
 #include "ScriptMgr.h"
 #include "SpellAuraEffects.h"
 #include "SpellAuras.h"
 #include "SpellMgr.h"
-#include "CharacterCache.h"
-#include "Chat.h"
-#include "DBCStores.h"
-#include "GameTime.h"
-#include "GuildPackets.h"
-#include "Log.h"
 #include "Util.h"
-#include "ObjectMgr.h"
 #include <algorithm>
 #include <cmath>
 #include <functional>
@@ -72,6 +72,7 @@ namespace
         uint32 timer = 0;
         uint32 guildId = 0;
         uint8 level = 0;
+        bool friendly = false;
         bool known = false;
 
         // Reinforced Gear: durability of every item at the killing blow, given back at resurrection.
@@ -89,7 +90,7 @@ namespace
 
     uint32 Pick(Player const* player, uint8 level2, uint32 value2, uint8 level1, uint32 value1)
     {
-        return RankValue(GetLevel(player->GetGuildId()), level2, value2, level1, value1);
+        return RankValue(GetPerkLevel(player), level2, value2, level1, value1);
     }
 
     // Guard so items the perks hand out don't trigger the perks again.
@@ -204,26 +205,29 @@ namespace GuildLevels
         PerkData* data = DataOf(player);
         uint32 guildId = player->GetGuildId();
         uint8 level = GetLevel(guildId);
-        bool changed = !data->known || data->guildId != guildId || data->level != level;
+        bool friendly = level && HasFriendlyGuildReputation(player);
+        uint8 perkLevel = friendly ? level : 0;
+        bool changed = !data->known || data->guildId != guildId || data->level != level || data->friendly != friendly;
         // Nothing to keep below the first perk's level: most players and bots (no guild, or a
         // guild that never levels) stop here.
-        if (!changed && (!force || level < PERK_GOOD_STANDING_1))
+        if (!changed && (!force || perkLevel < PERK_GOOD_STANDING_1))
             return;
 
         Config const& cfg = GetConfig();
         bool pvpMap = player->FindMap() && player->FindMap()->IsBattlegroundOrArena();
 
-        uint32 swiftSteeds = RankValue(level, PERK_SWIFT_STEEDS_2, cfg.swiftSteeds2, PERK_SWIFT_STEEDS_1, cfg.swiftSteeds1);
+        uint32 swiftSteeds = RankValue(perkLevel, PERK_SWIFT_STEEDS_2, cfg.swiftSteeds2,
+            PERK_SWIFT_STEEDS_1, cfg.swiftSteeds1);
         Keep(player, SPELL_SWIFT_STEEDS, swiftSteeds && !pvpMap, int32(swiftSteeds));
-        Keep(player, SPELL_SECOND_WIND, level >= PERK_SECOND_WIND && !pvpMap
+        Keep(player, SPELL_SECOND_WIND, perkLevel >= PERK_SECOND_WIND && !pvpMap
             && player->HasPlayerFlag(PLAYER_FLAGS_GHOST), int32(cfg.secondWindSpeed));
 
-        for (auto const& [perkLevel, spellId] : PERK_SPELLS)
+        for (auto const& [requiredLevel, spellId] : PERK_SPELLS)
         {
             bool has = player->HasSpell(spellId);
-            if (level >= perkLevel && !has)
+            if (perkLevel >= requiredLevel && !has)
                 player->learnSpell(spellId);
-            else if (level < perkLevel && has)
+            else if (perkLevel < requiredLevel && has)
                 player->removeSpell(spellId, SPEC_MASK_ALL, false);
         }
 
@@ -232,6 +236,7 @@ namespace GuildLevels
         data->known = true;
         data->guildId = guildId;
         data->level = level;
+        data->friendly = friendly;
 
         if (changed && IsRealPlayer(player))
         {
@@ -247,30 +252,73 @@ namespace GuildLevels
         auto f = [](char const* text, auto... args) { return Acore::StringFormat(text, args...); };
         return
         {
-            { PERK_GOOD_STANDING_1, "Good Standing", f("Reputation from killing monsters and completing quests increased by {}%.", c.goodStanding1) },
-            { PERK_HAGGLER_1, "Haggler", f("Prices and repairs at vendors reduced by {}%.", c.haggler1) },
-            { PERK_BATTLEFIELD_RENOWN_1, "Battlefield Renown", f("Honor from honorable kills increased by {}%.", c.battlefieldRenown1) },
-            { PERK_SWIFT_STEEDS_1, "Swift Steeds", f("Mounted and flying speed increased by {}%. Not active in battlegrounds and arenas.", c.swiftSteeds1) },
-            { PERK_LOYAL_FOLLOWING_1, "Loyal Following", f("Guild experience earned by the guild increased by {}%. Your own experience is unchanged.", c.loyalFollowing1) },
-            { PERK_GUILD_TITHE_1, "Guild Tithe", f("Each time you loot money from an enemy, an extra {}% is deposited into your guild bank.", c.guildTithe1) },
-            { PERK_FIELD_MEDICINE_1, "Field Medicine", f("Healing potions and healthstones heal {}% more.", c.fieldMedicine1) },
-            { PERK_REINFORCED_GEAR_1, "Reinforced Gear", f("Items lose {}% less durability when you die.", c.reinforcedGear1) },
-            { PERK_HAGGLER_2, "Haggler (Rank 2)", f("Prices and repairs at vendors reduced by {}%.", c.haggler2) },
-            { PERK_GUILD_VAULT, "Guild Vault", f("Teaches Guild Vault: summons a guild chest for 5 min that opens your guild bank. 1 hour cooldown.") },
-            { PERK_GOOD_STANDING_2, "Good Standing (Rank 2)", f("Reputation from killing monsters and completing quests increased by {}%.", c.goodStanding2) },
-            { PERK_BOUNTIFUL_HARVEST_1, "Bountiful Harvest", f("A {}% chance of an extra trade good or gem from Mining, Herbalism, Skinning and Disenchanting.", c.bountifulHarvest1) },
-            { PERK_BATTLEFIELD_RENOWN_2, "Battlefield Renown (Rank 2)", f("Honor from honorable kills increased by {}%.", c.battlefieldRenown2) },
-            { PERK_SECOND_WIND, "Second Wind", f("Health and mana when a guild member resurrects you increased by {}%, and you move {}% faster as a ghost. Not active in battlegrounds and arenas.", c.secondWindRes, c.secondWindSpeed) },
-            { PERK_GUILD_TITHE_2, "Guild Tithe (Rank 2)", f("Each time you loot money from an enemy, an extra {}% is deposited into your guild bank.", c.guildTithe2) },
-            { PERK_REINFORCED_GEAR_2, "Reinforced Gear (Rank 2)", f("Items lose {}% less durability when you die.", c.reinforcedGear2) },
-            { PERK_LOYAL_FOLLOWING_2, "Loyal Following (Rank 2)", f("Guild experience earned by the guild increased by {}%. Your own experience is unchanged.", c.loyalFollowing2) },
-            { PERK_LASTING_PROVISIONS_1, "Lasting Provisions", f("Well Fed, flask and elixir buffs last {}% longer.", c.lastingProvisions1) },
-            { PERK_ALCHEMISTS_BOUNTY, "Alchemist's Bounty", f("A {}% chance of an extra flask or elixir when you make one.", c.alchemistsBountyChance) },
-            { PERK_FIELD_MEDICINE_2, "Field Medicine (Rank 2)", f("Healing potions and healthstones heal {}% more.", c.fieldMedicine2) },
-            { PERK_BOUNTIFUL_HARVEST_2, "Bountiful Harvest (Rank 2)", f("A {}% chance of an extra trade good or gem from Mining, Herbalism, Skinning and Disenchanting.", c.bountifulHarvest2) },
-            { PERK_LASTING_PROVISIONS_2, "Lasting Provisions (Rank 2)", f("Well Fed, flask and elixir buffs last {}% longer.", c.lastingProvisions2) },
-            { PERK_SWIFT_STEEDS_2, "Swift Steeds (Rank 2)", f("Mounted and flying speed increased by {}%. Not active in battlegrounds and arenas.", c.swiftSteeds2) },
-            { PERK_MASS_RESURRECTION, "Mass Resurrection", f("Teaches Mass Resurrection: brings all dead party and raid members back to life with {}% health and mana.", c.massResHealth) },
+            { PERK_GOOD_STANDING_1, "Bonne réputation",
+                f("La réputation gagnée en tuant des monstres et en terminant des quêtes augmente de {} %.",
+                    c.goodStanding1) },
+            { PERK_HAGGLER_1, "Marchandage",
+                f("Les prix d’achat et de réparation chez les marchands baissent de {} %.", c.haggler1) },
+            { PERK_BATTLEFIELD_RENOWN_1, "Renommée au combat",
+                f("L’honneur gagné par les victoires honorables augmente de {} %.", c.battlefieldRenown1) },
+            { PERK_SWIFT_STEEDS_1, "Montures rapides",
+                f("La vitesse des montures terrestres et volantes augmente de {} %. Hors champs de bataille et arènes.",
+                    c.swiftSteeds1) },
+            { PERK_LOYAL_FOLLOWING_1, "Fidélité",
+                f("La guilde gagne {} % d’expérience supplémentaire. Votre expérience personnelle reste identique.",
+                    c.loyalFollowing1) },
+            { PERK_GUILD_TITHE_1, "Dîme de guilde",
+                f("Quand vous ramassez de l’argent sur un ennemi, un bonus de {} % est versé à la banque de guilde.",
+                    c.guildTithe1) },
+            { PERK_FIELD_MEDICINE_1, "Médecine de terrain",
+                f("Les potions de soins et les pierres de soins rendent {} % de points de vie supplémentaires.",
+                    c.fieldMedicine1) },
+            { PERK_REINFORCED_GEAR_1, "Équipement renforcé",
+                f("Votre équipement perd {} % de durabilité en moins à votre mort.", c.reinforcedGear1) },
+            { PERK_HAGGLER_2, "Marchandage (rang 2)",
+                f("Les prix d’achat et de réparation chez les marchands baissent de {} %.", c.haggler2) },
+            { PERK_GUILD_VAULT, "Coffre de guilde",
+                "Vous apprend à invoquer un coffre donnant accès à la banque de guilde pendant 5 min. "
+                "Temps de recharge : 1 h." },
+            { PERK_GOOD_STANDING_2, "Bonne réputation (rang 2)",
+                f("La réputation gagnée en tuant des monstres et en terminant des quêtes augmente de {} %.",
+                    c.goodStanding2) },
+            { PERK_BOUNTIFUL_HARVEST_1, "Récolte abondante",
+                f("{} % de chances d’obtenir un composant ou une gemme en plus en minant, en herborisant, "
+                    "en dépeçant ou en désenchantant.", c.bountifulHarvest1) },
+            { PERK_BATTLEFIELD_RENOWN_2, "Renommée au combat (rang 2)",
+                f("L’honneur gagné par les victoires honorables augmente de {} %.", c.battlefieldRenown2) },
+            { PERK_SECOND_WIND, "Second souffle",
+                f("Un membre de la guilde qui vous ressuscite vous rend {} % de vie et de mana en plus. "
+                    "Vous vous déplacez {} % plus vite en esprit. Hors champs de bataille et arènes.",
+                    c.secondWindRes, c.secondWindSpeed) },
+            { PERK_GUILD_TITHE_2, "Dîme de guilde (rang 2)",
+                f("Quand vous ramassez de l’argent sur un ennemi, un bonus de {} % est versé à la banque de guilde.",
+                    c.guildTithe2) },
+            { PERK_REINFORCED_GEAR_2, "Équipement renforcé (rang 2)",
+                f("Votre équipement perd {} % de durabilité en moins à votre mort.", c.reinforcedGear2) },
+            { PERK_LOYAL_FOLLOWING_2, "Fidélité (rang 2)",
+                f("La guilde gagne {} % d’expérience supplémentaire. Votre expérience personnelle reste identique.",
+                    c.loyalFollowing2) },
+            { PERK_LASTING_PROVISIONS_1, "Provisions durables",
+                f("Les effets des flacons, des élixirs et de Bien nourri durent {} % plus longtemps.",
+                    c.lastingProvisions1) },
+            { PERK_ALCHEMISTS_BOUNTY, "Fortune de l’alchimiste",
+                f("{} % de chances d’obtenir un flacon ou un élixir supplémentaire à la fabrication.",
+                    c.alchemistsBountyChance) },
+            { PERK_FIELD_MEDICINE_2, "Médecine de terrain (rang 2)",
+                f("Les potions de soins et les pierres de soins rendent {} % de points de vie supplémentaires.",
+                    c.fieldMedicine2) },
+            { PERK_BOUNTIFUL_HARVEST_2, "Récolte abondante (rang 2)",
+                f("{} % de chances d’obtenir un composant ou une gemme en plus en minant, en herborisant, "
+                    "en dépeçant ou en désenchantant.", c.bountifulHarvest2) },
+            { PERK_LASTING_PROVISIONS_2, "Provisions durables (rang 2)",
+                f("Les effets des flacons, des élixirs et de Bien nourri durent {} % plus longtemps.",
+                    c.lastingProvisions2) },
+            { PERK_SWIFT_STEEDS_2, "Montures rapides (rang 2)",
+                f("La vitesse des montures terrestres et volantes augmente de {} %. Hors champs de bataille et arènes.",
+                    c.swiftSteeds2) },
+            { PERK_MASS_RESURRECTION, "Résurrection de masse",
+                f("Vous apprend à ressusciter tous les membres morts du groupe ou du raid avec {} % de leurs points "
+                    "de vie et de leur mana.", c.massResHealth) },
         };
     }
 
@@ -332,10 +380,17 @@ public:
         if (data->raised && player->IsAlive())
         {
             data->raised = false;
-            uint32 pct = 100 + GetConfig().secondWindRes;
-            player->SetHealth(std::min<uint32>(player->GetMaxHealth(), uint32(uint64(player->GetHealth()) * pct / 100)));
-            if (player->GetMaxPower(POWER_MANA))
-                player->SetPower(POWER_MANA, std::min<uint32>(player->GetMaxPower(POWER_MANA), uint32(uint64(player->GetPower(POWER_MANA)) * pct / 100)));
+            if (HasPerk(player, PERK_SECOND_WIND))
+            {
+                uint32 pct = 100 + GetConfig().secondWindRes;
+                uint32 health = uint32(uint64(player->GetHealth()) * pct / 100);
+                player->SetHealth(std::min(player->GetMaxHealth(), health));
+                if (uint32 maxMana = player->GetMaxPower(POWER_MANA))
+                {
+                    uint32 mana = uint32(uint64(player->GetPower(POWER_MANA)) * pct / 100);
+                    player->SetPower(POWER_MANA, std::min(maxMana, mana));
+                }
+            }
         }
 
         // Reinforced Gear: a killing blow the player survived (a duel) leaves a snapshot behind.

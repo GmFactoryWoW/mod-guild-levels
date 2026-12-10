@@ -2,7 +2,7 @@
  * mod-guild-levels: the two perks you cast.
  *
  * - Guild Vault (90452): summons a guild chest (gameobject 9503400, a guild bank) for 5
- *   minutes. The spell's own effect does the summoning; the script only checks for a guild.
+ *   minutes. The spell's own effect does the summoning.
  * - Mass Resurrection (90454): offers every dead party or raid member within 100 yards (them or
  *   their corpse) a resurrection, the same way Resurrection does. A player who accepts can't be
  *   raised by it again for GuildLevels.Perk.MassResurrectionMinutes.
@@ -33,13 +33,21 @@ namespace
 {
     constexpr float MASS_RES_RANGE = 100.0f;
 
-    SpellCastResult NeedGuild(Unit* caster)
+    SpellCastResult CheckGuildPerk(Player* player, uint8 requiredLevel)
     {
-        Player* player = caster ? caster->ToPlayer() : nullptr;
-        if (!player || !player->GetGuildId())
+        if (!player)
             return SPELL_FAILED_DONT_REPORT;
+
+        if (!HasPerk(player, requiredLevel))
+        {
+            ChatHandler(player->GetSession()).SendNotification(
+                "Il faut être Amical auprès de la Guilde et avoir débloqué cet avantage.");
+            return SPELL_FAILED_DONT_REPORT;
+        }
+
         if (player->InBattleground())
             return SPELL_FAILED_NOT_HERE;
+
         return SPELL_CAST_OK;
     }
 
@@ -94,11 +102,7 @@ class spell_guild_levels_guild_vault : public SpellScript
 
     SpellCastResult CheckCast()
     {
-        SpellCastResult result = NeedGuild(GetCaster());
-        if (result == SPELL_FAILED_DONT_REPORT)
-            if (Player* player = GetCaster()->ToPlayer())
-                ChatHandler(player->GetSession()).SendNotification("You are not in a guild.");
-        return result;
+        return CheckGuildPerk(GetCaster()->ToPlayer(), PERK_GUILD_VAULT);
     }
 
     void Register() override
@@ -114,10 +118,12 @@ class spell_guild_levels_mass_resurrection : public SpellScript
     SpellCastResult CheckCast()
     {
         Player* caster = GetCaster()->ToPlayer();
-        if (!caster || !caster->GetGroup())
+        SpellCastResult result = CheckGuildPerk(caster, PERK_MASS_RESURRECTION);
+        if (result != SPELL_CAST_OK)
+            return result;
+
+        if (!caster->GetGroup())
             return SPELL_FAILED_TARGET_NOT_IN_PARTY;
-        if (caster->InBattleground())
-            return SPELL_FAILED_NOT_HERE;
 
         bool anyone = false;
         ForEachOtherMember(caster, [caster, &anyone](Player* member)
@@ -130,7 +136,7 @@ class spell_guild_levels_mass_resurrection : public SpellScript
     void HandleDummy(SpellEffIndex /*effIndex*/)
     {
         Player* caster = GetCaster()->ToPlayer();
-        if (!caster)
+        if (!HasPerk(caster, PERK_MASS_RESURRECTION))
             return;
 
         uint32 pct = GetConfig().massResHealth;

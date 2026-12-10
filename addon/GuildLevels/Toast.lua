@@ -3,6 +3,10 @@
 -- its own level-up banner shows it instead; this one is the stock fallback.
 
 local GL = GuildLevels
+if GL.ShowLevelUp then
+    return
+end
+
 local SHOW, FADE = 5, 1.5
 
 local toast = CreateFrame("Frame", "GuildLevelsToast", UIParent)
@@ -59,11 +63,11 @@ function GL.ShowLevelUp(level, perk)
     if dragon and dragon.ShowGuildLevelUp and dragon.ShowGuildLevelUp(level, perk, icon, PerkDescription(level)) then
         return
     end
-    heading:SetText("Guild Level " .. level .. "!")
+    heading:SetText("Niveau de guilde " .. level .. " !")
     if perk and perk ~= "" then
-        line:SetText("New guild perk: |cffffd200" .. perk .. "|r")
+        line:SetText("Nouvel avantage : |cffffd200" .. perk .. "|r")
     else
-        line:SetText("Your guild has reached a new level.")
+        line:SetText("Votre guilde a atteint un nouveau niveau.")
     end
     toastIcon:SetTexture(icon)
     elapsed = 0

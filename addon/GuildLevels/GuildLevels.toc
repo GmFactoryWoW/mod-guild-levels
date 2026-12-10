@@ -1,6 +1,6 @@
 ## Interface: 30300
-## Title: GuildLevels
-## Notes: Your guild's level, guild XP, perks, news and contribution. Needs EvilTactician's mod-guild-levels on the realm.
+## Title: Niveaux de guilde
+## Notes: Niveau, XP, avantages, actualités et contributions de guilde. Requiert mod-guild-levels sur le royaume.
 ## Author: buildthehomelab, EvilTactician
 ## Version: 2.0.1
 ## OptionalDeps: DragonUI

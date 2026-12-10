@@ -14,15 +14,18 @@
 #include "Chat.h"
 #include "Config.h"
 #include "DatabaseEnv.h"
+#include "DBCStores.h"
 #include "GameTime.h"
 #include "Guild.h"
 #include "GuildMgr.h"
 #include "Log.h"
 #include "Player.h"
+#include "ReputationMgr.h"
 #include "World.h"
 #include "WorldConfig.h"
 #include "WorldPacket.h"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <mutex>
 #include <unordered_map>
@@ -35,11 +38,11 @@ namespace GuildLevels
         Config config;
 
         // Cataclysm's guild XP from level N to N + 1 (N = 1..24), in thousands.
-        constexpr std::array<uint32, MAX_LEVEL - 1> CATACLYSM_XP =
-        {
+        constexpr auto CATACLYSM_XP = std::to_array<uint32>({
             16580, 18240, 19900, 21550, 23220, 24880, 26530, 28190, 29850, 31510, 33170, 34820,
             36490, 38140, 39800, 41450, 43120, 44780, 46430, 48090, 49750, 51410, 53060, 54730
-        };
+        });
+        static_assert(CATACLYSM_XP.size() == MAX_GUILD_LEVEL - 1);
 
         struct MemberRow
         {
@@ -110,15 +113,21 @@ namespace GuildLevels
         // Caller holds the lock. Adds xp to the guild's level progress and queues level-ups.
         void Grow(uint32 guildId, GuildState& state, uint64 xp)
         {
+            if (state.level >= MAX_GUILD_LEVEL)
+                return;
+
             state.totalXp += xp;
             state.xp += xp;
-            while (state.level < MAX_LEVEL && state.xp >= XPForLevel(state.level))
+            while (uint64 needed = XPForLevel(state.level))
             {
-                state.xp -= XPForLevel(state.level);
+                if (state.xp < needed)
+                    break;
+
+                state.xp -= needed;
                 ++state.level;
                 levelUps.emplace_back(guildId, state.level);
             }
-            if (state.level >= MAX_LEVEL)
+            if (state.level >= MAX_GUILD_LEVEL)
                 state.xp = 0;
             dirtyGuilds.insert(guildId);
             deletedGuilds.erase(guildId);
@@ -141,7 +150,8 @@ namespace GuildLevels
         c.bossXPRaid = sConfigMgr->GetOption<uint32>("GuildLevels.XP.BossRaid", 6000);
         c.heroicBonus = std::max(1.0f, sConfigMgr->GetOption<float>("GuildLevels.XP.HeroicBonus", 1.5f));
         c.dailyCap = sConfigMgr->GetOption<uint32>("GuildLevels.XP.DailyCap", 150000);
-        c.dailyCapUntilLevel = uint8(std::min<uint32>(MAX_LEVEL, sConfigMgr->GetOption<uint32>("GuildLevels.XP.DailyCapUntilLevel", 20)));
+        c.dailyCapUntilLevel = uint8(std::min<uint32>(MAX_GUILD_LEVEL,
+            sConfigMgr->GetOption<uint32>("GuildLevels.XP.DailyCapUntilLevel", 20)));
         c.raidGuildMembers = std::max<uint32>(1, sConfigMgr->GetOption<uint32>("GuildLevels.XP.RaidGuildMembers", 10));
         c.botGuildsEarn = sConfigMgr->GetOption<bool>("GuildLevels.XP.BotGuildsEarn", false);
         c.botsEarnWithGuildmate = sConfigMgr->GetOption<bool>("GuildLevels.XP.BotsEarnWithGuildmate", false);
@@ -178,8 +188,9 @@ namespace GuildLevels
 
     uint64 XPForLevel(uint8 level)
     {
-        if (level < 1 || level >= MAX_LEVEL)
+        if (level < 1 || level >= MAX_GUILD_LEVEL)
             return 0;
+
         return std::max<uint64>(1, uint64(double(CATACLYSM_XP[level - 1]) * 1000.0 * config.curveScale));
     }
 
@@ -212,9 +223,37 @@ namespace GuildLevels
         return state;
     }
 
+    bool HasFriendlyGuildReputation(Player const* player)
+    {
+        if (!player || !player->GetGuildId())
+            return false;
+
+        FactionEntry const* faction = sFactionStore.LookupEntry(GUILD_REPUTATION_FACTION);
+        return faction && player->GetReputationMgr().GetRank(faction) >= REP_FRIENDLY;
+    }
+
+    uint8 GetPerkLevel(Player const* player)
+    {
+        return HasFriendlyGuildReputation(player) ? GetLevel(player->GetGuildId()) : 0;
+    }
+
     bool HasPerk(Player const* player, uint8 perkLevel)
     {
-        return player && GetLevel(player->GetGuildId()) >= perkLevel;
+        return GetPerkLevel(player) >= perkLevel;
+    }
+
+    void SyncGuildReputation(Player* player, bool isMember, bool newlyJoined)
+    {
+        FactionEntry const* faction = sFactionStore.LookupEntry(GUILD_REPUTATION_FACTION);
+        if (!faction)
+            return;
+
+        ReputationMgr& reputation = player->GetReputationMgr();
+        if (!isMember || newlyJoined)
+            reputation.ResetReputation(faction);
+
+        if (isMember && config.enabled)
+            reputation.SetVisible(faction, true);
     }
 
     uint32 RankValue(uint8 guildLevel, uint8 level2, uint32 value2, uint8 level1, uint32 value1)
@@ -226,41 +265,65 @@ namespace GuildLevels
         return 0;
     }
 
-    uint64 AddXP(uint32 guildId, uint64 xp, std::vector<ObjectGuid::LowType> const& contributors)
+    void AddXP(uint32 guildId, uint64 xp, std::vector<Player*> const& contributors)
     {
-        if (!config.enabled || !guildId || !xp)
-            return 0;
+        if (!config.enabled || !guildId || !xp || contributors.empty())
+            return;
 
-        std::lock_guard<std::mutex> guard(lock);
-        GuildState& state = guilds[guildId];
-        if (state.level >= MAX_LEVEL)
-            return 0;
+        FactionEntry const* faction = sFactionStore.LookupEntry(GUILD_REPUTATION_FACTION);
+        uint64 friendly = std::count_if(contributors.begin(), contributors.end(), HasFriendlyGuildReputation);
+        std::size_t count = contributors.size();
+        auto shareFor = [&xp, count](std::size_t index) { return xp / count + (index < xp % count); };
 
-        // Loyal Following: the guild's own XP, not its members'.
-        if (uint32 pct = RankValue(state.level, PERK_LOYAL_FOLLOWING_2, config.loyalFollowing2, PERK_LOYAL_FOLLOWING_1, config.loyalFollowing1))
-            xp += xp * pct / 100;
-
-        RollDay(state);
-        if (uint64 cap = DailyCap(state.level))
-            xp = std::min(xp, cap > state.dayXp ? cap - state.dayXp : 0);
-        if (!xp)
-            return 0;
-
-        state.dayXp += xp;
-        Grow(guildId, state, xp);
-
-        if (!contributors.empty())
         {
-            uint64 share = std::max<uint64>(1, xp / contributors.size());
-            for (ObjectGuid::LowType guid : contributors)
-                Credit(guildId, guid, share);
+            std::lock_guard<std::mutex> guard(lock);
+            GuildState& state = guilds[guildId];
+            uint32 pct = RankValue(state.level, PERK_LOYAL_FOLLOWING_2, config.loyalFollowing2,
+                PERK_LOYAL_FOLLOWING_1, config.loyalFollowing1);
+            xp += xp * pct * friendly / (100 * count);
+
+            RollDay(state);
+            if (uint64 cap = DailyCap(state.level))
+                xp = std::min(xp, cap > state.dayXp ? cap - state.dayXp : 0);
+
+            if (!xp)
+                return;
+
+            // Members of a max-level guild must still be able to unlock its perks.
+            if (state.level < MAX_GUILD_LEVEL)
+            {
+                state.dayXp += xp;
+                Grow(guildId, state, xp);
+                for (std::size_t i = 0; i < count; ++i)
+                    if (uint64 share = shareFor(i))
+                        Credit(guildId, contributors[i]->GetGUID().GetCounter(), share);
+            }
         }
-        return xp;
+
+        if (!faction)
+            return;
+
+        for (std::size_t i = 0; i < count; ++i)
+        {
+            uint64 share = shareFor(i);
+            if (!share)
+                break;
+
+            ReputationMgr& reputation = contributors[i]->GetReputationMgr();
+            int32 standing = reputation.GetReputation(faction);
+            if (standing >= ReputationMgr::Reputation_Cap)
+                continue;
+
+            int32 gain = int32(std::min<uint64>(share, ReputationMgr::Reputation_Cap - standing));
+            // An absolute update preserves the exact XP amount regardless of the realm reputation rate.
+            if (reputation.SetOneFactionReputation(faction, float(standing + gain), false))
+                reputation.SendState(reputation.GetState(faction));
+        }
     }
 
     void SetLevel(uint32 guildId, uint8 level)
     {
-        level = std::clamp<uint8>(level, 1, MAX_LEVEL);
+        level = std::clamp<uint8>(level, 1, MAX_GUILD_LEVEL);
         std::lock_guard<std::mutex> guard(lock);
         GuildState& state = guilds[guildId];
         if (level > state.level)
@@ -274,9 +337,7 @@ namespace GuildLevels
     void AddXPUncapped(uint32 guildId, uint64 xp)
     {
         std::lock_guard<std::mutex> guard(lock);
-        GuildState& state = guilds[guildId];
-        if (state.level < MAX_LEVEL)
-            Grow(guildId, state, xp);
+        Grow(guildId, guilds[guildId], xp);
     }
 
     void AddCashFlow(uint32 guildId, ObjectGuid::LowType guid, uint64 money)
@@ -366,8 +427,13 @@ namespace GuildLevels
                     continue;
                 }
                 GuildState& state = guilds[guildId];
-                state.level = std::clamp<uint8>(f[1].Get<uint8>(), 1, MAX_LEVEL);
-                state.xp = f[2].Get<uint64>();
+                uint8 savedLevel = f[1].Get<uint8>();
+                uint64 savedXP = f[2].Get<uint64>();
+                state.level = std::clamp<uint8>(savedLevel, 1, MAX_GUILD_LEVEL);
+                state.xp = state.level == MAX_GUILD_LEVEL ? 0 : savedXP;
+                if (state.level != savedLevel || state.xp != savedXP)
+                    dirtyGuilds.insert(guildId);
+
                 state.totalXp = f[3].Get<uint64>();
                 state.day = f[4].Get<uint32>();
                 state.dayXp = f[5].Get<uint64>();
@@ -469,10 +535,10 @@ namespace GuildLevels
             if (!config.announce)
                 continue;
 
-            std::string text = Acore::StringFormat("|cff40c040Your guild has reached level {}!|r", level);
+            std::string text = Acore::StringFormat("|cff40c040Votre guilde a atteint le niveau {} !|r", level);
             std::string perk = PerkName(level);
             if (!perk.empty())
-                text += Acore::StringFormat(" New guild perk: |cffffd200{}|r.", perk);
+                text += Acore::StringFormat(" Nouvel avantage : |cffffd200{}|r.", perk);
 
             WorldPacket data;
             ChatHandler::BuildChatPacket(data, CHAT_MSG_SYSTEM, LANG_UNIVERSAL, nullptr, nullptr, text);
